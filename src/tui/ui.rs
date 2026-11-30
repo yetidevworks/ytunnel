@@ -255,6 +255,11 @@ fn render_help_modal(f: &mut Frame) {
             Span::raw(" don't count"),
         ]),
         Line::from(vec![
+            Span::raw("  A cloudflared that "),
+            Span::styled("stopped retrying", Style::default().fg(Color::Green)),
+            Span::raw(" is restarted"),
+        ]),
+        Line::from(vec![
             Span::raw("  System notifications on tunnel "),
             Span::styled("down/up", Style::default().fg(Color::Red)),
         ]),

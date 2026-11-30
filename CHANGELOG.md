@@ -1,5 +1,9 @@
 ## Changelog
 
+### v1.1.2
+
+- **Restart a cloudflared that gave up** - After a long run of failed reconnects, cloudflared can stop retrying: the process stays alive with no connections to Cloudflare and nothing more in its log, so the tunnel stays dead (with a green dot in the list) until it's restarted by hand. ytunnel now restarts it when its health check fails, it has had no edge connections for a minute, and its log has been silent for a minute, since a cloudflared that's still retrying logs every attempt. Each restart sends a "Tunnel Restarted" notification and is written to `health.log`, and the same tunnel is restarted at most once every 5 minutes
+
 ### v1.1.1
 
 - **No down notifications while cloudflared is reconnecting** - 1.1.0 still reported a tunnel down when the network stayed unsettled for a few minutes: the tunnels lost their Cloudflare connections at different moments, some kept answering, so nothing looked like a full outage, and a tunnel that was reconnecting for 80 seconds hit 3 failed checks. A failed check no longer counts while that tunnel's cloudflared has been short of its usual 4 edge connections at any point in the last minute, since it's already reconnecting. The count is read just before and just after each probe, and every 5 seconds for the selected tunnel. A tunnel that keeps failing for 5 minutes is reported down regardless, so one that can't reconnect at all is still caught

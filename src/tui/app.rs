@@ -54,6 +54,18 @@ const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 // the failures counted, so one that can't reconnect at all still gets noticed
 const FAILING_LIMIT: Duration = Duration::from_secs(5 * 60);
 
+// cloudflared sometimes gives up after a long run of failed reconnects: the
+// process stays alive with no edge connections and stops logging, so the
+// tunnel is dead until it's restarted. A tunnel whose probe fails while it has
+// had no connections, and written nothing to its log, for this long is
+// restarted. A cloudflared that's still retrying logs every attempt (its
+// backoff tops out around 30 seconds), so it never goes this quiet.
+const STALL_LIMIT: Duration = Duration::from_secs(60);
+
+// Minimum time between automatic restarts of the same tunnel, so one that
+// can't connect at all doesn't get restarted every round
+const RESTART_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+
 // health.log is rotated to health.log.1 once it passes this size
 const HEALTH_LOG_MAX: u64 = 1024 * 1024;
 
@@ -125,19 +137,74 @@ fn utc_timestamp_at(secs: i64) -> String {
     )
 }
 
-// (name, hostname, metrics url) for probing a tunnel
-fn probe_target(entry: &TunnelEntry) -> (String, String, String) {
-    (
-        entry.tunnel.name.clone(),
-        entry.tunnel.hostname.clone(),
-        entry.tunnel.metrics_url(),
-    )
+// What a health probe needs to know about a tunnel
+struct ProbeTarget {
+    name: String,
+    hostname: String,
+    metrics_url: String,
+    log_path: Option<std::path::PathBuf>,
+}
+
+fn probe_target(entry: &TunnelEntry) -> ProbeTarget {
+    ProbeTarget {
+        name: entry.tunnel.name.clone(),
+        hostname: entry.tunnel.hostname.clone(),
+        metrics_url: entry.tunnel.metrics_url(),
+        log_path: entry.tunnel.log_path().ok(),
+    }
 }
 
 // cloudflared's current edge connection count, or None if it didn't answer
 async fn ha_connections(metrics_url: &str) -> Option<u64> {
     let metrics = TunnelMetrics::fetch(metrics_url).await;
     metrics.available.then_some(metrics.ha_connections)
+}
+
+// How long ago cloudflared last wrote to its log
+fn log_quiet_for(path: Option<&std::path::Path>) -> Option<Duration> {
+    std::fs::metadata(path?)
+        .ok()?
+        .modified()
+        .ok()?
+        .elapsed()
+        .ok()
+}
+
+// Append lines to health.log in the config folder, next to tunnels.toml.
+// Best effort: a write failure never gets in the way of the TUI.
+fn append_health_log(lines: &[String]) {
+    use std::io::Write;
+
+    if lines.is_empty() {
+        return;
+    }
+    let Ok(dir) = config::config_dir() else {
+        return;
+    };
+    let path = dir.join("health.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > HEALTH_LOG_MAX) {
+        std::fs::rename(&path, dir.join("health.log.1")).ok();
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let ts = utc_timestamp();
+        for line in lines {
+            writeln!(file, "{} {}", ts, line).ok();
+        }
+    }
+}
+
+// Restart a stalled cloudflared. Unlike restart_tunnel_op this doesn't touch
+// DNS or the tunnel config, which only need the Cloudflare API when nothing
+// about them has changed, and the API may well be unreachable right now.
+async fn restart_stalled_tunnel(name: String, account_name: String) {
+    daemon::stop_daemon(&name, &account_name).await.ok();
+    if let Err(e) = daemon::start_daemon(&name, &account_name).await {
+        append_health_log(&[format!("{} restart failed: {}", name, e)]);
+    }
 }
 
 // One health.log line (without the timestamp) for a probe result
@@ -869,6 +936,10 @@ pub struct App {
     ha_short_at: HashMap<String, Instant>,
     // Consecutive periodic rounds in which no tunnel answered at all
     offline_rounds: u32,
+    // When each tunnel's probes started reading zero edge connections
+    ha_zero_since: HashMap<String, Instant>,
+    // When ytunnel last restarted each tunnel's stalled cloudflared
+    last_restart: HashMap<String, Instant>,
     // Tunnels with a health probe currently running
     health_in_flight: HashSet<String>,
     // Background health probe results arrive here
@@ -891,6 +962,8 @@ struct ProbeResult {
     probe: Probe,
     ha_before: Option<u64>,
     ha_after: Option<u64>,
+    // How long ago cloudflared last wrote to its log, read after the probe
+    log_quiet: Option<Duration>,
 }
 
 // Outcome of one batch of health probes, keyed by tunnel name since the
@@ -967,6 +1040,8 @@ impl App {
             failing_since: HashMap::new(),
             ha_short_at: HashMap::new(),
             offline_rounds: 0,
+            ha_zero_since: HashMap::new(),
+            last_restart: HashMap::new(),
             health_in_flight: HashSet::new(),
             health_tx,
             health_rx,
@@ -1035,6 +1110,8 @@ impl App {
             failing_since: HashMap::new(),
             ha_short_at: HashMap::new(),
             offline_rounds: 0,
+            ha_zero_since: HashMap::new(),
+            last_restart: HashMap::new(),
             health_in_flight: HashSet::new(),
             health_tx,
             health_rx,
@@ -1827,7 +1904,7 @@ impl App {
         }
 
         let target = probe_target(entry);
-        self.status_message = Some(format!("Checking health of {}...", target.0));
+        self.status_message = Some(format!("Checking health of {}...", target.name));
         self.spawn_health_probes(vec![target], true);
     }
 
@@ -1836,7 +1913,7 @@ impl App {
         if self.demo {
             return;
         }
-        let targets: Vec<(String, String, String)> = self
+        let targets: Vec<ProbeTarget> = self
             .tunnels
             .iter()
             .filter(|e| e.status == TunnelStatus::Running && !e.tunnel.hostname.is_empty())
@@ -1845,13 +1922,13 @@ impl App {
         self.spawn_health_probes(targets, false);
     }
 
-    // Probe (name, hostname, metrics url) targets in the background, all at
-    // once, and send the batch back as one round. Awaiting them here would
-    // freeze the UI for up to HEALTH_TIMEOUT whenever the network is down.
-    fn spawn_health_probes(&mut self, targets: Vec<(String, String, String)>, manual: bool) {
-        let targets: Vec<(String, String, String)> = targets
+    // Probe tunnels in the background, all at once, and send the batch back
+    // as one round. Awaiting them here would freeze the UI for up to
+    // HEALTH_TIMEOUT whenever the network is down.
+    fn spawn_health_probes(&mut self, targets: Vec<ProbeTarget>, manual: bool) {
+        let targets: Vec<ProbeTarget> = targets
             .into_iter()
-            .filter(|(name, _, _)| !self.health_in_flight.contains(name))
+            .filter(|t| !self.health_in_flight.contains(&t.name))
             .collect();
         if targets.is_empty() {
             return;
@@ -1866,29 +1943,30 @@ impl App {
             Err(_) => return,
         };
 
-        for (name, _, _) in &targets {
-            self.health_in_flight.insert(name.clone());
+        for t in &targets {
+            self.health_in_flight.insert(t.name.clone());
         }
         let tx = self.health_tx.clone();
 
         tokio::spawn(async move {
             let handles: Vec<_> = targets
                 .into_iter()
-                .map(|(name, hostname, metrics_url)| {
+                .map(|t| {
                     let client = client.clone();
                     tokio::spawn(async move {
                         // Read the connection count on both sides of the
                         // probe: a stalled link usually only shows up as a
                         // dropped connection once the probe is under way
-                        let ha_before = ha_connections(&metrics_url).await;
-                        let url = format!("https://{}", hostname);
+                        let ha_before = ha_connections(&t.metrics_url).await;
+                        let url = format!("https://{}", t.hostname);
                         let probe = classify_probe(client.head(&url).send().await);
-                        let ha_after = ha_connections(&metrics_url).await;
+                        let ha_after = ha_connections(&t.metrics_url).await;
                         ProbeResult {
-                            name,
+                            name: t.name,
                             probe,
                             ha_before,
                             ha_after,
+                            log_quiet: log_quiet_for(t.log_path.as_deref()),
                         }
                     })
                 })
@@ -1977,8 +2055,63 @@ impl App {
             if let Some(line) = self.record_probe(&r, round.manual, now) {
                 lines.push(line);
             }
+            if let Some(line) = self.restart_if_stalled(&r, now) {
+                lines.push(line);
+            }
         }
         self.write_health_log(&lines);
+    }
+
+    // Restart a tunnel whose cloudflared has given up: its probe failed, it
+    // has read zero edge connections for STALL_LIMIT, and its log has been
+    // silent that long too. Returns the health.log line for a restart.
+    fn restart_if_stalled(&mut self, r: &ProbeResult, now: Instant) -> Option<String> {
+        let readings: Vec<u64> = [r.ha_before, r.ha_after].into_iter().flatten().collect();
+        if readings.iter().any(|&ha| ha > 0) {
+            self.ha_zero_since.remove(&r.name);
+            return None;
+        }
+        // A metrics endpoint that didn't answer tells us nothing either way
+        if readings.is_empty() {
+            return None;
+        }
+        let zero_for = now.duration_since(*self.ha_zero_since.entry(r.name.clone()).or_insert(now));
+
+        let log_quiet = r.log_quiet.unwrap_or_default();
+        let cooling_down = self
+            .last_restart
+            .get(&r.name)
+            .is_some_and(|t| now.duration_since(*t) < RESTART_COOLDOWN);
+        if r.probe.is_ok() || zero_for < STALL_LIMIT || log_quiet < STALL_LIMIT || cooling_down {
+            return None;
+        }
+
+        // Only ytunnel's own daemons can be restarted
+        let entry = self.tunnels.iter().find(|e| e.tunnel.name == r.name)?;
+        if entry.kind != TunnelKind::Managed {
+            return None;
+        }
+        let account_name = entry.tunnel.account_name.clone();
+
+        self.last_restart.insert(r.name.clone(), now);
+        self.ha_zero_since.remove(&r.name);
+        if !self.demo {
+            tokio::spawn(restart_stalled_tunnel(r.name.clone(), account_name));
+        }
+        self.status_message = Some(format!(
+            "↻ Restarted {}: cloudflared had no connections and had stopped retrying",
+            r.name
+        ));
+        self.send_system_notification(
+            &format!("Tunnel Restarted: {}", r.name),
+            "cloudflared had lost its connections to Cloudflare and stopped retrying",
+        );
+        Some(format!(
+            "{} restarting cloudflared: no connections for {}s, nothing logged for {}s",
+            r.name,
+            zero_for.as_secs(),
+            log_quiet.as_secs()
+        ))
     }
 
     // Apply one probe result to a tunnel. A success counts at once. A failure
@@ -2084,30 +2217,10 @@ impl App {
         Some(health_log_line(r, &verdict))
     }
 
-    // Append lines to health.log in the config folder, next to tunnels.toml.
-    // Best effort: a write failure never gets in the way of the TUI.
+    // Write lines to health.log, except for demo data
     fn write_health_log(&self, lines: &[String]) {
-        use std::io::Write;
-
-        if self.demo || lines.is_empty() {
-            return;
-        }
-        let Ok(dir) = config::config_dir() else {
-            return;
-        };
-        let path = dir.join("health.log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > HEALTH_LOG_MAX) {
-            std::fs::rename(&path, dir.join("health.log.1")).ok();
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let ts = utc_timestamp();
-            for line in lines {
-                writeln!(file, "{} {}", ts, line).ok();
-            }
+        if !self.demo {
+            append_health_log(lines);
         }
     }
 
@@ -3651,6 +3764,16 @@ mod tests {
             probe,
             ha_before: Some(before),
             ha_after: Some(after),
+            log_quiet: Some(Duration::ZERO),
+        }
+    }
+
+    // A failed probe from a cloudflared with no connections that hasn't
+    // logged anything for `quiet` seconds
+    fn dead(name: &str, quiet: u64) -> ProbeResult {
+        ProbeResult {
+            log_quiet: Some(Duration::from_secs(quiet)),
+            ..with_ha(name, Probe::ServerError(530), 0, 0)
         }
     }
 
@@ -3826,6 +3949,87 @@ mod tests {
         assert!(!app.failing_since.contains_key(&pivx));
     }
 
+    // grav-premium on 2026-11-16 at 01:32 UTC: after a network outage its
+    // cloudflared dropped its last connection, stopped retrying and went
+    // quiet, and stayed dead until it was restarted by hand
+    #[test]
+    fn a_cloudflared_that_gave_up_is_restarted() {
+        let (mut app, a, b, c) = checked_demo();
+
+        // Zero connections, but only just
+        app.apply_health_round(auto(vec![dead(&a, 70), up(&b, OK), up(&c, OK)]));
+        assert!(!app.last_restart.contains_key(&a));
+
+        // A minute later with nothing logged: restart it
+        app.ha_zero_since.insert(a.clone(), ago(61));
+        app.apply_health_round(auto(vec![dead(&a, 100), up(&b, OK), up(&c, OK)]));
+        assert!(app.last_restart.contains_key(&a));
+        assert!(!app.ha_zero_since.contains_key(&a));
+        let message = app.status_message.clone().unwrap();
+        assert!(message.contains("Restarted"), "{}", message);
+
+        // Still dead right after: no second restart until the cooldown ends
+        app.ha_zero_since.insert(a.clone(), ago(61));
+        let first = app.last_restart[&a];
+        app.apply_health_round(auto(vec![dead(&a, 100), up(&b, OK), up(&c, OK)]));
+        assert_eq!(app.last_restart[&a], first);
+
+        app.last_restart.insert(a.clone(), ago(301));
+        app.apply_health_round(auto(vec![dead(&a, 100), up(&b, OK), up(&c, OK)]));
+        assert!(app.last_restart[&a] > first);
+    }
+
+    #[test]
+    fn a_cloudflared_still_retrying_is_left_alone() {
+        let (mut app, a, b, c) = checked_demo();
+        app.ha_zero_since.insert(a.clone(), ago(120));
+
+        // Zero connections for two minutes, but it logged a retry recently
+        app.apply_health_round(auto(vec![dead(&a, 20), up(&b, OK), up(&c, OK)]));
+        assert!(!app.last_restart.contains_key(&a));
+
+        // Any connection clears the clock
+        app.apply_health_round(auto(vec![
+            with_ha(&a, Probe::ServerError(530), 0, 1),
+            up(&b, OK),
+            up(&c, OK),
+        ]));
+        assert!(!app.ha_zero_since.contains_key(&a));
+    }
+
+    #[test]
+    fn unknown_connection_counts_neither_start_nor_clear_the_stall_clock() {
+        let (mut app, a, b, c) = checked_demo();
+        let unknown = ProbeResult {
+            ha_before: None,
+            ha_after: None,
+            ..dead(&a, 100)
+        };
+        app.apply_health_round(auto(vec![unknown, up(&b, OK), up(&c, OK)]));
+        assert!(!app.ha_zero_since.contains_key(&a));
+
+        app.ha_zero_since.insert(a.clone(), ago(30));
+        let unknown = ProbeResult {
+            ha_before: None,
+            ha_after: None,
+            ..dead(&a, 100)
+        };
+        app.apply_health_round(auto(vec![unknown, up(&b, OK), up(&c, OK)]));
+        assert!(app.ha_zero_since.contains_key(&a));
+    }
+
+    #[test]
+    fn a_tunnel_that_answers_is_never_restarted() {
+        let (mut app, a, b, c) = checked_demo();
+        app.ha_zero_since.insert(a.clone(), ago(120));
+        let answering = ProbeResult {
+            probe: OK,
+            ..dead(&a, 100)
+        };
+        app.apply_health_round(auto(vec![answering, up(&b, OK), up(&c, OK)]));
+        assert!(!app.last_restart.contains_key(&a));
+    }
+
     #[test]
     fn a_manual_check_reports_a_pending_failure() {
         let (mut app, a, _, _) = checked_demo();
@@ -3857,6 +4061,7 @@ mod tests {
                 probe: OK,
                 ha_before: None,
                 ha_after: Some(4),
+                log_quiet: None,
             },
             "",
         );
